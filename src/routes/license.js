@@ -1,30 +1,23 @@
 const { Hono } = require("hono");
-const fs = require("fs");
-const path = require("path");
+const { getStore } = require("../lib/store");
+const { rateLimit, clientIp } = require("../lib/ratelimit");
+const { readJson, authenticate } = require("../lib/http");
 
 const app = new Hono();
-const DB_FILE = process.env.AUTH_DB || path.join(__dirname, "../../data/users.json");
 
-function loadUsers() {
-  try { return JSON.parse(fs.readFileSync(DB_FILE, "utf8")); }
-  catch (_) { return {}; }
-}
-function saveUsers(users) {
-  fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
-  fs.writeFileSync(DB_FILE, JSON.stringify(users, null, 2));
-}
-
-// Tier definitions
+// Tier definitions. Model lists can be replaced without a code change by setting
+// TIER_MODELS to JSON, e.g. {"pro":["model-a","model-b"]}, so retired models
+// never strand paying users.
 const TIERS = {
   free: {
     name: "Free",
     price: 0,
     engine: "ollama",
     models: ["gpt-oss:120b", "gpt-oss:20b", "qwen2.5-coder", "deepseek-coder", "hermes3", "llama3.1"],
-    description: "Local AI — runs on your machine, unlimited, $0 forever",
-    requestsPerDay: -1,  // unlimited (it's local)
+    description: "Local AI that runs on your machine",
+    requestsPerDay: -1, // local models are not metered
     maxTokens: 32768,
-    cloudAI: false,      // no cloud API key bundled
+    cloudAI: false,
     features: ["nexus-engine", "cli-tools", "local-ai", "mcp-servers", "plugins"],
   },
   pro: {
@@ -32,10 +25,10 @@ const TIERS = {
     price: 15,
     engine: "cloud",
     models: ["claude-haiku-4-5-20251001", "claude-sonnet-4-20250514", "gpt-4o-mini"],
-    description: "Cloud AI — Claude Sonnet + Haiku, 500 requests/day",
+    description: "Cloud AI, 500 requests a day",
     requestsPerDay: 500,
     maxTokens: 8192,
-    cloudAI: true,       // your API key bundled
+    cloudAI: true,
     features: ["nexus-engine", "cli-tools", "local-ai", "cloud-ai", "mcp-servers", "plugins", "priority-support"],
   },
   ultra: {
@@ -43,7 +36,7 @@ const TIERS = {
     price: 30,
     engine: "cloud",
     models: ["claude-opus-4-20250514", "claude-sonnet-4-20250514", "claude-haiku-4-5-20251001", "gpt-4o", "gpt-4o-mini"],
-    description: "Full power — Claude Opus + all models, 5000 requests/day",
+    description: "All models, 5,000 requests a day",
     requestsPerDay: 5000,
     maxTokens: 32768,
     cloudAI: true,
@@ -51,49 +44,75 @@ const TIERS = {
   },
 };
 
-// POST /v1/license/verify
-app.post("/verify", async (c) => {
-  const { apiKey } = await c.req.json();
-  if (!apiKey) return c.json({ valid: false, error: "API key required" }, 400);
+function modelOverrides() {
+  try {
+    const parsed = JSON.parse(process.env.TIER_MODELS || "{}");
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch (_) {
+    console.error("TIER_MODELS is not valid JSON; using built-in model lists");
+    return {};
+  }
+}
 
-  const users = loadUsers();
-  const user = Object.entries(users).find(([_, u]) => u.apiKey === apiKey);
-  if (!user) return c.json({ valid: false, error: "Invalid key" }, 401);
+function tierInfo(id) {
+  const base = TIERS[id] || TIERS.free;
+  const override = modelOverrides()[id];
+  return Array.isArray(override) ? { ...base, models: override } : base;
+}
 
-  const [email, data] = user;
-  const tier = data.tier || "free";
-  const tierInfo = TIERS[tier] || TIERS.free;
+// Per-report caps: a client can never add more than this in one call.
+const MAX_REQUESTS_PER_REPORT = 1000;
+const MAX_TOKENS_PER_REPORT = 5000000;
 
-  return c.json({
-    valid: true,
-    tier,
-    ...tierInfo,
-  });
+function countField(value, max) {
+  if (value === undefined || value === null) return 0;
+  return Number.isInteger(value) && value >= 0 && value <= max ? value : null;
+}
+
+const licenseLimit = rateLimit({ name: "license", windowMs: 60 * 1000, max: Number(process.env.LICENSE_RATE_MAX) || 120, key: clientIp });
+
+// POST /v1/license/verify  (X-API-Key header, or { apiKey } in the body for older clients)
+app.post("/verify", licenseLimit, async (c) => {
+  const body = (await readJson(c)) || {};
+  const found = authenticate(c, body);
+  if (!found) return c.json({ valid: false, error: "invalid or missing API key" }, 401);
+  const tier = found.user.tier || "free";
+  return c.json({ valid: true, tier, ...tierInfo(tier) });
 });
 
-// POST /v1/license/usage
-app.post("/usage", async (c) => {
-  const { apiKey, requests, tokens, model } = await c.req.json();
-  if (!apiKey) return c.json({ error: "API key required" }, 400);
+// POST /v1/license/usage  { requests, tokens, model? }
+// Client-reported usage can only go up, and only by bounded amounts. Limits that
+// matter for billing must be enforced where cloud requests are actually served.
+app.post("/usage", licenseLimit, async (c) => {
+  const body = await readJson(c);
+  if (!body) return c.json({ error: "invalid JSON body" }, 400);
+  const found = authenticate(c, body);
+  if (!found) return c.json({ error: "invalid or missing API key" }, 401);
 
-  const users = loadUsers();
-  const entry = Object.entries(users).find(([_, u]) => u.apiKey === apiKey);
-  if (!entry) return c.json({ error: "Invalid key" }, 401);
-
-  const [email, data] = entry;
-  data.usage = data.usage || { requests: 0, tokens: 0 };
-  data.usage.requests += requests || 0;
-  data.usage.tokens += tokens || 0;
-  data.lastActive = new Date().toISOString();
-  users[email] = data;
-  saveUsers(users);
-
+  const requests = countField(body.requests, MAX_REQUESTS_PER_REPORT);
+  const tokens = countField(body.tokens, MAX_TOKENS_PER_REPORT);
+  if (requests === null || tokens === null) {
+    return c.json(
+      { error: `requests and tokens must be whole numbers from 0 to ${MAX_REQUESTS_PER_REPORT} and ${MAX_TOKENS_PER_REPORT}` },
+      400
+    );
+  }
+  const usage = found.user.usage || { requests: 0, tokens: 0 };
+  getStore().update(found.email, {
+    usage: { requests: usage.requests + requests, tokens: usage.tokens + tokens },
+    lastActive: new Date().toISOString(),
+  });
   return c.json({ ok: true });
 });
 
-// GET /v1/license/tiers — public, show on the website
-app.get("/tiers", (c) => {
-  return c.json({ tiers: Object.entries(TIERS).map(([id, t]) => ({ id, name: t.name, price: t.price, description: t.description, models: t.models, features: t.features, cloudAI: t.cloudAI })) });
-});
+// GET /v1/license/tiers  (public, shown on the website)
+app.get("/tiers", (c) =>
+  c.json({
+    tiers: Object.keys(TIERS).map((id) => {
+      const t = tierInfo(id);
+      return { id, name: t.name, price: t.price, description: t.description, models: t.models, features: t.features, cloudAI: t.cloudAI };
+    }),
+  })
+);
 
 module.exports = app;
